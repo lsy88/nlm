@@ -226,16 +226,115 @@ func (c *Client) CheckSourceFreshness(sourceID string) (*pb.CheckSourceFreshness
 }
 
 func (c *Client) ActOnSources(projectID string, action string, sourceIDs []string) error {
-	req := &pb.ActOnSourcesRequest{
-		ProjectId: projectID,
-		Action:    action,
-		SourceIds: sourceIDs,
+	// For mindmap, the first parameter is the SOURCE ID (with 4 levels of nesting)
+	// and the sixth parameter uses [CONTEXT]
+	// For other actions, the first parameter is the PROJECT ID
+	var firstParam interface{}
+	var sourceIDsList []interface{}
+
+	if action == "interactive_mindmap" && len(sourceIDs) > 0 {
+		// For mindmap with explicit source ID: use source ID in first param (3 levels, becomes 4 after JSON marshaling)
+		firstParam = []interface{}{
+			[]interface{}{
+				[]interface{}{sourceIDs[0]},
+			},
+		}
+		// Use [CONTEXT] in the action sources list
+		sourceIDsList = []interface{}{
+			[]interface{}{"[CONTEXT]", ""},
+		}
+	} else if len(sourceIDs) == 0 {
+		// No source IDs provided: use project ID in first param with [CONTEXT]
+		firstParam = []interface{}{
+			[]interface{}{
+				[]interface{}{projectID},
+			},
+		}
+		sourceIDsList = []interface{}{
+			[]interface{}{"[CONTEXT]", ""},
+		}
+	} else {
+		// Explicit source IDs for other actions: use project ID in first param
+		firstParam = []interface{}{
+			[]interface{}{
+				[]interface{}{projectID},
+			},
+		}
+		for _, sourceID := range sourceIDs {
+			sourceIDsList = append(sourceIDsList, []interface{}{sourceID, ""})
+		}
 	}
-	ctx := context.Background()
-	_, err := c.orchestrationService.ActOnSources(ctx, req)
+
+	// Build the args array in the correct format for ActOnSources:
+	// [[[[id]]]], null, null, null, null, [action, source_ids, ""], null, [2, null, [1]]
+	actOnSourcesArgs := []interface{}{
+		firstParam, // ID (source ID for mindmap, project ID otherwise) with 4 levels
+		nil,        // null
+		nil,        // null
+		nil,        // null
+		nil,        // null
+		// Action and source IDs array
+		[]interface{}{
+			action,        // The action type (e.g., "interactive_mindmap")
+			sourceIDsList, // Source IDs array
+			"",            // Empty string
+		},
+		nil, // null
+		// Metadata array
+		[]interface{}{2, nil, []interface{}{1}},
+	}
+
+	// Debug output - print the payload
+	if payloadJSON, err := json.MarshalIndent(actOnSourcesArgs, "", "  "); err == nil {
+		fmt.Fprintf(os.Stderr, "\n=== ActOnSources Payload ===\n")
+		fmt.Fprintf(os.Stderr, "Action: %s\n", action)
+		fmt.Fprintf(os.Stderr, "Project ID: %s\n", projectID)
+		fmt.Fprintf(os.Stderr, "Source IDs: %v\n", sourceIDs)
+		fmt.Fprintf(os.Stderr, "Payload JSON:\n%s\n", string(payloadJSON))
+		fmt.Fprintf(os.Stderr, "============================\n\n")
+	}
+
+	resp, err := c.rpc.Do(rpc.Call{
+		ID:         rpc.RPCActOnSources,
+		NotebookID: projectID,
+		Args:       actOnSourcesArgs,
+	})
 	if err != nil {
 		return fmt.Errorf("act on sources: %w", err)
 	}
+
+	if c.config.Debug {
+		fmt.Printf("ActOnSources response: %s\n", string(resp))
+	}
+
+	// For mindmap action, save the JSON response to a file
+	if action == "interactive_mindmap" && len(resp) > 0 {
+		// Response format: [["JSON_STRING",null,[ids]]]
+		// Parse the outer array to extract the JSON string
+		var outerArray [][]interface{}
+		if err := json.Unmarshal(resp, &outerArray); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Failed to parse mindmap response: %v\n", err)
+		} else if len(outerArray) > 0 && len(outerArray[0]) > 0 {
+			// Extract the JSON string from first element
+			if jsonStr, ok := outerArray[0][0].(string); ok {
+				// Pretty print the JSON
+				var mindmapData interface{}
+				if err := json.Unmarshal([]byte(jsonStr), &mindmapData); err != nil {
+					fmt.Fprintf(os.Stderr, "Warning: Failed to parse mindmap JSON: %v\n", err)
+				} else {
+					// Write pretty-printed JSON to file
+					filename := fmt.Sprintf("mindmap-%s.json", projectID)
+					prettyJSON, _ := json.MarshalIndent(mindmapData, "", "  ")
+					if err := os.WriteFile(filename, prettyJSON, 0644); err != nil {
+						fmt.Fprintf(os.Stderr, "Warning: Failed to save mindmap to %s: %v\n", filename, err)
+					} else {
+						fmt.Printf("Mindmap saved to: %s\n", filename)
+					}
+				}
+			}
+		}
+	}
+
 	return nil
 }
 
@@ -2006,12 +2105,45 @@ type PPTOverviewResult struct {
 	PPTID     string
 	Title     string
 	PPTData   string // Base64 encoded or URL
-	IsReady   bool
+	IsReady   bool   // true when Status == "ready"
+	Status    string // "pending" (creating), "ready", "failed" — matches ArtifactState 1/2/3
+}
+
+// CreatePPTOverviewOptions holds optional style, language, format and length for PPT creation.
+// When a field is nil, it is sent as null in the payload.
+// Format: 1=detailed materials (default), 2=presenter slides. Length: 2=short, 3=default.
+type CreatePPTOverviewOptions struct {
+	StylePrompt *string // Style prompt string. nil sends null
+	Language    *string // Language code (e.g. "ko", "en"). nil sends null
+	Format      *int    // Format: 1=detailed materials, 2=presenter slides. nil uses 1
+	Length      *int    // Length: 2=short, 3=default. nil uses 3
 }
 
 func (c *Client) CreatePPTOverview(projectID string, sourceIDs []string) (*PPTOverviewResult, error) {
+	return c.CreatePPTOverviewWithOptions(projectID, sourceIDs, nil)
+}
+
+func (c *Client) CreatePPTOverviewWithOptions(projectID string, sourceIDs []string, opts *CreatePPTOverviewOptions) (*PPTOverviewResult, error) {
 	if projectID == "" {
 		return nil, fmt.Errorf("project ID required")
+	}
+
+	var stylePrompt, language interface{} = nil, nil
+	format := 1 // default: detailed materials
+	length := 3 // default
+	if opts != nil {
+		if opts.StylePrompt != nil {
+			stylePrompt = *opts.StylePrompt
+		}
+		if opts.Language != nil {
+			language = *opts.Language
+		}
+		if opts.Format != nil {
+			format = *opts.Format
+		}
+		if opts.Length != nil {
+			length = *opts.Length
+		}
 	}
 
 	// Get source IDs from project if not provided
@@ -2043,8 +2175,14 @@ func (c *Client) CreatePPTOverview(projectID string, sourceIDs []string) (*PPTOv
 		sourceIDsArray = append(sourceIDsArray, []interface{}{[]interface{}{sourceID}})
 	}
 
-	// PPT structure based on the request:
-	// [[2], "notebook-id", [null, null, 8, [[["id1"]], [["id2"]]], null, null, null, null, null, null, null, null, null, null, null, null, [[]]]]]
+	// PPT structure: [..., [14]: [["style","ko",1,3]], [[]]]
+	// [14] inner: [0]=style, [1]=language, [2]=format(1=detailed materials, 2=presenter slides), [3]=length(2=short, 3=default)
+	settingsArray := []interface{}{}
+	if stylePrompt != nil || language != nil || format != 1 || length != 3 {
+		settingsArray = []interface{}{
+			[]interface{}{stylePrompt, language, format, length},
+		}
+	}
 	pptArgs := []interface{}{
 		[]interface{}{2}, // Mode
 		projectID,        // Notebook ID
@@ -2065,6 +2203,7 @@ func (c *Client) CreatePPTOverview(projectID string, sourceIDs []string) (*PPTOv
 			nil,
 			nil,
 			nil,
+			settingsArray,   // [14] style, language, format, length (nil = unspecified)
 			[]interface{}{}, // Empty array at the end
 		},
 	}
@@ -2200,6 +2339,7 @@ func (c *Client) ListPPTOverviews(projectID string) ([]*PPTOverviewResult, error
 						result := &PPTOverviewResult{
 							ProjectID: projectID,
 							IsReady:   false,
+							Status:    "pending",
 						}
 
 						// Extract artifact ID (index 0)
@@ -2212,11 +2352,17 @@ func (c *Client) ListPPTOverviews(projectID string) ([]*PPTOverviewResult, error
 							result.Title = title
 						}
 
-						// Check status (index 4)
+						// Artifact status: 1=creating, 2=ready, 3/4=failed (API uses 4 for failed)
 						if len(artifact) > 4 {
 							if status, ok := artifact[4].(float64); ok {
-								if int(status) == 3 {
+								s := int(status)
+								if s == 2 {
+									result.Status = "ready"
 									result.IsReady = true
+								} else if s >= 3 {
+									result.Status = "failed"
+								} else {
+									result.Status = "pending"
 								}
 							}
 						}
@@ -2240,6 +2386,7 @@ func (c *Client) ListPPTOverviews(projectID string) ([]*PPTOverviewResult, error
 						if downloadURL != "" {
 							result.PPTData = downloadURL
 							result.IsReady = true
+							result.Status = "ready"
 						}
 
 						results = append(results, result)
@@ -2283,6 +2430,335 @@ func (c *Client) DownloadPPTWithAuth(pptURL, filename string) error {
 	u, err := url.Parse(pptURL)
 	if err != nil {
 		return fmt.Errorf("parse PPT download_url: %w", err)
+	}
+	u.RawQuery = u.Query().Encode()
+
+	// Use browser to download the file with authentication
+	ba := auth.New(c.config.Debug)
+	return ba.DownloadFileWithAuth(u.String(), filename)
+}
+
+// Infographic operations
+
+type InfographicOverviewResult struct {
+	ProjectID       string
+	InfographicID   string
+	Title           string
+	InfographicData string // Base64 encoded or URL
+	IsReady         bool
+	Status          string // "pending", "ready", "failed" — matches ArtifactState 1/2/3
+}
+
+// CreateInfographicOverviewOptions holds optional style, language, orientation and detail level for infographic creation.
+// When a field is nil, it is sent as null in the payload.
+// Orientation: 1=landscape (default), 2=portrait, 3=square. DetailLevel: 1=concise, 2=standard (default), 3=detailed.
+type CreateInfographicOverviewOptions struct {
+	StylePrompt *string // Style prompt string. nil sends null
+	Language    *string // Language code (e.g. "ko", "en"). nil sends null
+	Orientation *int    // Output shape: 1=landscape, 2=portrait, 3=square. nil uses 1
+	DetailLevel *int    // Detail level: 1=concise, 2=standard, 3=detailed. nil uses 2
+}
+
+func (c *Client) CreateInfographicOverview(projectID string, sourceIDs []string) (*InfographicOverviewResult, error) {
+	return c.CreateInfographicOverviewWithOptions(projectID, sourceIDs, nil)
+}
+
+func (c *Client) CreateInfographicOverviewWithOptions(projectID string, sourceIDs []string, opts *CreateInfographicOverviewOptions) (*InfographicOverviewResult, error) {
+	if projectID == "" {
+		return nil, fmt.Errorf("project ID required")
+	}
+
+	var stylePrompt, language interface{} = nil, nil
+	orientation := 1 // default: landscape
+	detailLevel := 2 // default: standard
+	if opts != nil {
+		if opts.StylePrompt != nil {
+			stylePrompt = *opts.StylePrompt
+		}
+		if opts.Language != nil {
+			language = *opts.Language
+		}
+		if opts.Orientation != nil {
+			orientation = *opts.Orientation
+		}
+		if opts.DetailLevel != nil {
+			detailLevel = *opts.DetailLevel
+		}
+	}
+
+	// Get source IDs from project if not provided
+	if len(sourceIDs) == 0 {
+		project, err := c.GetProject(projectID)
+		if err != nil {
+			return nil, fmt.Errorf("get project: %w", err)
+		}
+
+		// Extract all source IDs from the project
+		for _, source := range project.Sources {
+			if source.SourceId != nil && source.SourceId.SourceId != "" {
+				sourceIDs = append(sourceIDs, source.SourceId.SourceId)
+			}
+		}
+
+		if len(sourceIDs) == 0 {
+			return nil, fmt.Errorf("no sources found in project")
+		}
+
+		if c.config.Debug {
+			fmt.Printf("Using %d sources from project for Infographic creation\n", len(sourceIDs))
+		}
+	}
+
+	// Format source IDs as required: [[["id1"]], [["id2"]], ...]
+	var sourceIDsArray []interface{}
+	for _, sourceID := range sourceIDs {
+		sourceIDsArray = append(sourceIDsArray, []interface{}{[]interface{}{sourceID}})
+	}
+
+	// Infographic structure:
+	// [[2], "notebook-id", [null, null, 7, ...], [14]: [["prompt","ko",null,1,2]], [[]]]]
+	// [14] inner: [0]=style, [1]=language, [2]=null, [3]=orientation(1=landscape/2=portrait/3=square), [4]=detail level
+	infographicArgs := []interface{}{
+		[]interface{}{2}, // Mode
+		projectID,        // Notebook ID
+		[]interface{}{
+			nil,
+			nil,
+			7,              // Type (7 for Infographic, vs 8 for PPT, 3 for video)
+			sourceIDsArray, // [[["id1"]], [["id2"]]]
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			[]interface{}{ // [14] Additional settings: style, language, orientation, detail level
+				[]interface{}{
+					stylePrompt, // style prompt, nil sends null
+					language,    // language code, nil sends null
+					nil,
+					orientation, // orientation: 1=landscape, 2=portrait, 3=square
+					detailLevel, // detail level: 1=concise, 2=standard, 3=detailed
+				},
+			},
+			[]interface{}{}, // Empty array at the end
+		},
+	}
+
+	// Infographic uses the same RPC endpoint as video/PPT but with different type
+	resp, err := c.rpc.Do(rpc.Call{
+		ID:         rpc.RPCCreateInfographicOverview,
+		NotebookID: projectID,
+		Args:       infographicArgs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Infographic overview: %w", err)
+	}
+
+	// Parse response - Infographic returns similar structure: [["infographic-id", "title", status, ...]]
+	var responseData []interface{}
+	if err := json.Unmarshal(resp, &responseData); err != nil {
+		// Try parsing as string then as JSON (double encoded)
+		var strData string
+		if err2 := json.Unmarshal(resp, &strData); err2 == nil {
+			if err3 := json.Unmarshal([]byte(strData), &responseData); err3 != nil {
+				return nil, fmt.Errorf("parse Infographic response: %w", err)
+			}
+		} else {
+			return nil, fmt.Errorf("parse Infographic response: %w", err)
+		}
+	}
+
+	result := &InfographicOverviewResult{
+		ProjectID: projectID,
+		IsReady:   false, // Infographic generation is async
+	}
+
+	// Extract Infographic details from response
+	if len(responseData) > 0 {
+		if infographicData, ok := responseData[0].([]interface{}); ok && len(infographicData) > 0 {
+			// First element is Infographic ID
+			if id, ok := infographicData[0].(string); ok {
+				result.InfographicID = id
+				if c.config.Debug {
+					fmt.Printf("Infographic creation initiated with ID: %s\n", id)
+				}
+			}
+			// Second element is title
+			if len(infographicData) > 1 {
+				if title, ok := infographicData[1].(string); ok {
+					result.Title = title
+				}
+			}
+			// Third element is status (1 = processing, 2 = ready?)
+			if len(infographicData) > 2 {
+				if status, ok := infographicData[2].(float64); ok {
+					result.IsReady = status == 2
+				}
+			}
+		}
+	}
+
+	return result, nil
+}
+
+// ListInfographicOverviews returns Infographic overviews for a notebook
+func (c *Client) ListInfographicOverviews(projectID string) ([]*InfographicOverviewResult, error) {
+	if !c.config.UseDirectRPC {
+		return nil, fmt.Errorf("Infographic list requires --direct-rpc flag")
+	}
+
+	// Use ListArtifacts RPC to get all artifacts, then filter for Infographic (type 7)
+	resp, err := c.rpc.Do(rpc.Call{
+		ID: rpc.RPCListArtifacts,
+		Args: []interface{}{
+			[]interface{}{2}, // Mode
+			projectID,
+			"NOT artifact.status = \"ARTIFACT_STATUS_SUGGESTED\"", // Filter
+		},
+		NotebookID: projectID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list artifacts for Infographic: %w", err)
+	}
+
+	// Parse response
+	var responseData []interface{}
+	if err := json.Unmarshal(resp, &responseData); err != nil {
+		var strData string
+		if err2 := json.Unmarshal(resp, &strData); err2 == nil {
+			if err3 := json.Unmarshal([]byte(strData), &responseData); err3 != nil {
+				return nil, fmt.Errorf("parse artifacts response: %w", err)
+			}
+		} else {
+			return nil, fmt.Errorf("parse artifacts response: %w", err)
+		}
+	}
+
+	results := []*InfographicOverviewResult{}
+
+	// Helper function to recursively search for image URL (infographics use images, not PDFs)
+	var findImageURL func(interface{}) string
+	findImageURL = func(item interface{}) string {
+		switch v := item.(type) {
+		case string:
+			// Look for googleusercontent.com image URLs (infographics are images)
+			if strings.Contains(v, "lh3.googleusercontent.com/notebooklm/") {
+				return v
+			}
+		case []interface{}:
+			for _, subItem := range v {
+				if url := findImageURL(subItem); url != "" {
+					return url
+				}
+			}
+		case map[string]interface{}:
+			for _, val := range v {
+				if url := findImageURL(val); url != "" {
+					return url
+				}
+			}
+		}
+		return ""
+	}
+
+	if len(responseData) > 0 {
+		if artifactsArray, ok := responseData[0].([]interface{}); ok {
+			for _, artifactItem := range artifactsArray {
+				if artifact, ok := artifactItem.([]interface{}); ok && len(artifact) >= 3 {
+					// Check artifact type (index 2)
+					artifactType, ok := artifact[2].(float64)
+					if !ok {
+						continue
+					}
+
+					// Type 7 is Infographic
+					if int(artifactType) == 7 {
+						result := &InfographicOverviewResult{
+							ProjectID: projectID,
+							IsReady:   false,
+							Status:    "pending",
+						}
+
+						// Extract artifact ID (index 0)
+						if id, ok := artifact[0].(string); ok {
+							result.InfographicID = id
+						}
+
+						// Extract title (index 1)
+						if title, ok := artifact[1].(string); ok {
+							result.Title = title
+						}
+
+						// Artifact status: 1=creating, 2=ready, 3/4=failed (API uses 4 for failed)
+						if len(artifact) > 4 {
+							if status, ok := artifact[4].(float64); ok {
+								s := int(status)
+								if s == 2 {
+									result.Status = "ready"
+									result.IsReady = true
+								} else if s >= 3 {
+									result.Status = "failed"
+								} else {
+									result.Status = "pending"
+								}
+							}
+						}
+
+						// Search for image URL (infographics are images, not PDFs)
+						imageURL := findImageURL(artifact)
+
+						if imageURL != "" {
+							result.InfographicData = imageURL
+							result.IsReady = true
+							result.Status = "ready"
+						}
+
+						results = append(results, result)
+					}
+				}
+			}
+		}
+	}
+
+	return results, nil
+}
+
+// SaveInfographicToFile saves Infographic data to a file
+// NOTE: For URL downloads, use client.DownloadInfographicWithAuth() for proper authentication
+func (r *InfographicOverviewResult) SaveInfographicToFile(filename string) error {
+	if r.InfographicData == "" {
+		return fmt.Errorf("no Infographic data to save")
+	}
+
+	// Check if InfographicData is a URL or base64 data
+	if strings.HasPrefix(r.InfographicData, "http://") || strings.HasPrefix(r.InfographicData, "https://") {
+		return fmt.Errorf("Infographic data is a URL, use DownloadInfographicWithAuth() instead")
+	}
+
+	// Try to decode as base64
+	infographicBytes, err := base64.StdEncoding.DecodeString(r.InfographicData)
+	if err != nil {
+		// If not base64, treat as raw data
+		infographicBytes = []byte(r.InfographicData)
+	}
+
+	if err := os.WriteFile(filename, infographicBytes, 0644); err != nil {
+		return fmt.Errorf("write Infographic file: %w", err)
+	}
+
+	return nil
+}
+
+// DownloadInfographicWithAuth downloads an Infographic using browser with authentication
+func (c *Client) DownloadInfographicWithAuth(infographicURL, filename string) error {
+	u, err := url.Parse(infographicURL)
+	if err != nil {
+		return fmt.Errorf("parse Infographic download_url: %w", err)
 	}
 	u.RawQuery = u.Query().Encode()
 
